@@ -1,0 +1,553 @@
+name: Build Counter for iPhone
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write the source and project files
+        run: |
+          cat > Counter.swift <<'COUNTER_SOURCE'
+          import SwiftUI
+          import UIKit
+          import PDFKit
+
+          struct FamilyUnit: Codable, Identifiable {
+              var id = UUID()
+              var names: [String]
+              var title: String { names.joined(separator: " & ") }
+          }
+
+          struct Headcount {
+              let units: [FamilyUnit]
+              let guests: Int
+              let occasion: String
+              var total: Int { units.reduce(guests) { $0 + $1.names.count } }
+              var guestLine: String { guests > 0 ? "+ \(guests) \(guests == 1 ? "guest" : "guests")" : "" }
+
+              func makePDF(date: Date = .now) -> Data {
+                  let page = CGRect(x: 0, y: 0, width: 612, height: 792)
+                  return UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
+                      let style = NSMutableParagraphStyle()
+                      style.alignment = .center
+                      let width: CGFloat = 508
+                      var y: CGFloat = 48
+                      func text(_ value: String, font: UIFont, color: UIColor = .black) {
+                          guard !value.isEmpty else { return }
+                          let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: style]
+                          let opts: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+                          let body = value as NSString
+                          let height = ceil(body.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude), options: opts, attributes: attrs, context: nil).height) + 2
+                          if y + height > 742 {
+                              ctx.beginPage()
+                              y = 52
+                          }
+                          body.draw(with: CGRect(x: 52, y: y, width: width, height: height), options: opts, attributes: attrs, context: nil)
+                          y += height + 8
+                      }
+                      ctx.beginPage()
+                      let size: CGFloat = total < 1000 ? 178 : (total < 10_000 ? 145 : 110)
+                      text(String(total), font: .systemFont(ofSize: size, weight: .black))
+                      text(occasion, font: .systemFont(ofSize: 21, weight: .semibold))
+                      y += 12
+                      for unit in units { text(unit.title, font: .systemFont(ofSize: 19)) }
+                      text(guestLine, font: .systemFont(ofSize: 19))
+                      y += 16
+                      text(date.formatted(date: .complete, time: .omitted), font: .systemFont(ofSize: 12), color: .darkGray)
+                  }
+              }
+          }
+
+          @main
+          struct CounterApp: App {
+              var body: some Scene {
+                  WindowGroup { CounterView().tint(.primary) }
+              }
+          }
+
+          struct CounterView: View {
+              private enum Field: Hashable { case single, first, second, occasion }
+              @AppStorage("counter.family.v1") private var savedData = Data()
+              @State private var family: [FamilyUnit] = []
+              @State private var selected = Set<UUID>()
+              @State private var single = ""
+              @State private var first = ""
+              @State private var second = ""
+              @State private var occasion = ""
+              @State private var guests = 0
+              @State private var counting = false
+              @State private var deletion: FamilyUnit?
+              @State private var pdf: PDFExport?
+              @State private var error: String?
+              @FocusState private var field: Field?
+              @Namespace private var dock
+              @Environment(\.accessibilityReduceMotion) private var reduceMotion
+              @ScaledMetric(relativeTo: .largeTitle) private var figure: CGFloat = 108
+
+              private var report: Headcount {
+                  Headcount(units: family.filter { selected.contains($0.id) }, guests: guests,
+                            occasion: clean(occasion))
+              }
+              private func clean(_ value: String) -> String { String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)) }
+
+              var body: some View {
+                  ScrollViewReader { reader in
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 24) {
+                              Color.clear.frame(height: 0).id("top").accessibilityHidden(true)
+                              if counting { countPage } else { familyPage }
+                          }
+                          .padding(.horizontal, 24)
+                          .padding(.bottom, 100)
+                          .frame(maxWidth: 560)
+                          .frame(maxWidth: .infinity)
+                      }
+                      .scrollDismissesKeyboard(.interactively)
+                      .onChange(of: counting) { _, _ in reader.scrollTo("top", anchor: .top) }
+                      .overlay(alignment: .bottom) {
+                          if field == nil { bottomDock.padding(.horizontal, 18).padding(.bottom, 5) }
+                      }
+                  }
+                  .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                  .onAppear {
+                      family = (try? JSONDecoder().decode([FamilyUnit].self, from: savedData)) ?? []
+                  }
+                  .sheet(item: $pdf) { PDFSheet(export: $0) }
+                  .confirmationDialog("Remove from Family?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible, presenting: deletion) { unit in
+                      Button("Remove", role: .destructive) {
+                          family.removeAll { $0.id == unit.id }
+                          selected.remove(unit.id)
+                          save()
+                      }
+                  } message: { unit in Text(unit.title) }
+                  .alert("Couldn’t create PDF", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                      Button("OK") { error = nil }
+                  } message: { Text(error ?? "") }
+              }
+
+              private var familyPage: some View {
+                  Group {
+                      VStack(alignment: .leading, spacing: 5) {
+                          Text("Counter").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                          let size = family.reduce(0) { $0 + $1.names.count }
+                          if size > 0 { Text("\(size) \(size == 1 ? "person" : "people") in your family").foregroundStyle(.secondary) }
+                      }
+                      VStack(alignment: .leading, spacing: 7) {
+                          heading("Add a person")
+                          HStack(spacing: 8) {
+                              nameField("Name", accessibility: "Person’s name", text: $single, key: .single)
+                                  .submitLabel(.done).onSubmit(addSingle)
+                              addButton(label: "Add person", allowed: !clean(single).isEmpty, addSingle)
+                          }
+                      }
+                      VStack(alignment: .leading, spacing: 7) {
+                          heading("Add a couple")
+                          HStack(spacing: 8) {
+                              nameField("Name", accessibility: "First name in couple", text: $first, key: .first)
+                                  .submitLabel(.next).onSubmit { field = .second }
+                              nameField("Name", accessibility: "Second name in couple", text: $second, key: .second)
+                                  .submitLabel(.done).onSubmit(addCouple)
+                              addButton(label: "Add couple", allowed: !clean(first).isEmpty && !clean(second).isEmpty, addCouple)
+                          }
+                      }
+                      VStack(alignment: .leading, spacing: 0) {
+                          heading("Family").padding(.bottom, 8)
+                          if family.isEmpty { Text("No one yet.").foregroundStyle(.secondary) }
+                          ForEach(family) { unit in
+                              HStack(spacing: 12) {
+                                  unitText(unit)
+                                  Spacer(minLength: 0)
+                                  Button { deletion = unit } label: {
+                                      Image(systemName: "xmark").font(.subheadline.weight(.medium))
+                                          .foregroundStyle(.secondary).frame(width: 44, height: 44)
+                                  }.buttonStyle(.plain).accessibilityLabel("Remove \(unit.title)")
+                              }.frame(minHeight: 48)
+                              Divider()
+                          }
+                      }
+                  }
+              }
+
+              private var countPage: some View {
+                  Group {
+                      Button { changeScreen(false) } label: {
+                          Label("Family", systemImage: "chevron.left").font(.subheadline.weight(.semibold))
+                              .padding(.vertical, 8).frame(minHeight: 44, alignment: .leading)
+                      }.buttonStyle(.plain)
+                      VStack(spacing: -6) {
+                          Text(report.total.formatted()).font(.system(size: min(figure, 148), weight: .black))
+                              .monospacedDigit().lineLimit(1).minimumScaleFactor(0.3)
+                              .contentTransition(.numericText())
+                              .accessibilityIdentifier("headcount")
+                          Text(report.total == 1 ? "person" : "people").font(.subheadline).foregroundStyle(.secondary)
+                      }.frame(maxWidth: .infinity)
+                      nameField("Occasion (optional)", accessibility: "Occasion", text: $occasion, key: .occasion)
+                          .submitLabel(.done).onSubmit { field = nil }
+                      VStack(alignment: .leading, spacing: 0) {
+                          heading("Who’s coming").padding(.bottom, 8)
+                          if family.isEmpty { Text("No family added yet.").foregroundStyle(.secondary) }
+                          ForEach(family) { unit in
+                              let checked = selected.contains(unit.id)
+                              Button {
+                                  withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+                                      if checked { selected.remove(unit.id) } else { selected.insert(unit.id) }
+                                  }
+                              } label: {
+                                  HStack(spacing: 13) {
+                                      Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                          .font(.system(size: 22, weight: .medium)).frame(width: 26)
+                                          .contentTransition(.symbolEffect(.replace))
+                                      unitText(unit)
+                                      Spacer(minLength: 0)
+                                  }.frame(minHeight: 49).contentShape(Rectangle())
+                              }.buttonStyle(.plain).accessibilityLabel(unit.title)
+                                  .accessibilityValue(checked ? "Checked" : "Unchecked")
+                                  .accessibilityAddTraits(checked ? .isSelected : [])
+                              Divider()
+                          }
+                      }
+                      HStack {
+                          heading("Guests")
+                          Spacer()
+                          HStack(spacing: 0) {
+                              guestButton("minus", label: "Fewer guests", by: -1).disabled(guests == 0)
+                              Text(guests.formatted()).font(.body.monospacedDigit()).frame(minWidth: 35)
+                                  .accessibilityLabel("\(guests) guests")
+                              guestButton("plus", label: "More guests", by: 1).disabled(guests == 9_999)
+                          }.background(.primary.opacity(0.07), in: Capsule())
+                      }
+                  }
+              }
+
+              private var bottomDock: some View {
+                  GlassEffectContainer(spacing: 16) {
+                      HStack {
+                          Spacer(minLength: 0)
+                          if counting {
+                              Button(action: makeExport) {
+                                  Label("Print / PDF", systemImage: "printer")
+                                      .font(.body.weight(.semibold)).padding(.horizontal, 26).frame(height: 63)
+                              }
+                              .buttonStyle(.plain)
+                              .glassEffect(.regular.interactive(), in: .capsule)
+                              .glassEffectID("primaryAction", in: dock)
+                          } else {
+                              Button { changeScreen(true) } label: {
+                                  Image(systemName: "plus").font(.system(size: 29, weight: .medium))
+                                      .frame(width: 75, height: 63)
+                              }
+                              .buttonStyle(.plain)
+                              .glassEffect(.regular.interactive(), in: .capsule)
+                              .glassEffectID("primaryAction", in: dock)
+                              .accessibilityLabel("Start a count")
+                          }
+                          Spacer(minLength: 0)
+                      }
+                  }
+              }
+              private func heading(_ text: String) -> some View {
+                  Text(text).font(.headline).accessibilityAddTraits(.isHeader)
+              }
+              private func unitText(_ unit: FamilyUnit) -> some View {
+                  VStack(alignment: .leading, spacing: 2) {
+                      Text(unit.title).font(.body.weight(.medium))
+                      if unit.names.count == 2 { Text("Couple").font(.caption).foregroundStyle(.secondary) }
+                  }.padding(.vertical, 5)
+              }
+              private func nameField(_ hint: String, accessibility: String, text: Binding<String>, key: Field) -> some View {
+                  TextField(hint, text: text)
+                      .textInputAutocapitalization(.words).font(.body)
+                      .padding(.horizontal, 11).frame(minHeight: 46)
+                      .background(.primary.opacity(0.055), in: .rect(cornerRadius: 11))
+                      .focused($field, equals: key).accessibilityLabel(accessibility)
+                      .onChange(of: text.wrappedValue) { _, next in
+                          if next.count > 100 { text.wrappedValue = String(next.prefix(100)) }
+                      }
+              }
+              private func addButton(label: String, allowed: Bool, _ action: @escaping () -> Void) -> some View {
+                  Button(action: action) {
+                      Text("Add").font(.subheadline.weight(.semibold)).padding(.horizontal, 10).frame(minWidth: 45, minHeight: 46)
+                          .background(.primary.opacity(0.08), in: .rect(cornerRadius: 11))
+                  }.buttonStyle(.plain).disabled(!allowed).opacity(allowed ? 1 : 0.42).accessibilityLabel(label)
+              }
+              private func guestButton(_ image: String, label: String, by step: Int) -> some View {
+                  Button {
+                      withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { guests += step }
+                  } label: {
+                      Image(systemName: image).font(.system(size: 15, weight: .semibold))
+                          .frame(width: 44, height: 44).contentShape(Rectangle())
+                  }.buttonStyle(.plain).accessibilityLabel(label).opacity(guests + step < 0 || guests + step > 9_999 ? 0.28 : 1)
+              }
+              private func changeScreen(_ showCount: Bool) {
+                  field = nil
+                  withAnimation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.77)) { counting = showCount }
+              }
+              private func addSingle() {
+                  let value = clean(single)
+                  guard !value.isEmpty else { return }
+                  family.append(FamilyUnit(names: [value])); save()
+                  single = ""; field = nil
+              }
+              private func addCouple() {
+                  let values = [clean(first), clean(second)]
+                  guard values.allSatisfy({ !$0.isEmpty }) else { return }
+                  family.append(FamilyUnit(names: values)); save()
+                  first = ""; second = ""; field = nil
+              }
+              private func save() {
+                  if let data = try? JSONEncoder().encode(family) { savedData = data }
+              }
+              private func makeExport() {
+                  field = nil
+                  do { pdf = try PDFExport(data: report.makePDF()) }
+                  catch { self.error = error.localizedDescription }
+              }
+          }
+
+          struct PDFExport: Identifiable {
+              let id = UUID()
+              let file: URL
+              init(data: Data) throws {
+                  let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Counter-\(id.uuidString)", isDirectory: true)
+                  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                  file = directory.appendingPathComponent("Count.pdf")
+                  try data.write(to: file, options: [.atomic, .completeFileProtection])
+              }
+          }
+
+          struct PDFSheet: View {
+              let export: PDFExport
+              @Environment(\.dismiss) private var dismiss
+              @State private var printError: String?
+              var body: some View {
+                  NavigationStack {
+                      PDFPreview(file: export.file)
+                          .navigationTitle("Count PDF").navigationBarTitleDisplayMode(.inline)
+                          .toolbar {
+                              ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                              ToolbarItem(placement: .topBarTrailing) { ShareLink(item: export.file).accessibilityLabel("Share PDF") }
+                              ToolbarItem(placement: .topBarTrailing) {
+                                  Button(action: printReport) { Label("Print", systemImage: "printer") }.accessibilityLabel("Print")
+                              }
+                          }
+                  }
+                  .alert("Can’t print", isPresented: Binding(get: { printError != nil }, set: { if !$0 { printError = nil } })) {
+                      Button("OK") { printError = nil }
+                  } message: { Text(printError ?? "") }
+              }
+              private func printReport() {
+                  guard UIPrintInteractionController.isPrintingAvailable else {
+                      printError = "Printing isn’t available here. You can still share or save the PDF."
+                      return
+                  }
+                  let printer = UIPrintInteractionController.shared
+                  let info = UIPrintInfo(dictionary: nil)
+                  info.jobName = "Count"
+                  info.outputType = .grayscale
+                  printer.printInfo = info
+                  printer.printingItem = export.file
+                  printer.present(animated: true) { _, _, error in
+                      if let error { DispatchQueue.main.async { printError = error.localizedDescription } }
+                  }
+              }
+          }
+
+          struct PDFPreview: UIViewRepresentable {
+              let file: URL
+              func makeUIView(context: Context) -> PDFView {
+                  let view = PDFView()
+                  view.displayMode = .singlePageContinuous
+                  view.displayDirection = .vertical
+                  view.backgroundColor = .systemGray5
+                  view.document = PDFDocument(url: file)
+                  view.autoScales = true
+                  return view
+              }
+              func updateUIView(_ uiView: PDFView, context: Context) {}
+          }
+          COUNTER_SOURCE
+          cat > CounterUITests.swift <<'COUNTER_SOURCE'
+          import XCTest
+
+          final class CounterUITests: XCTestCase {
+              @MainActor func testFamilyCountPersistenceAndPDF() throws {
+                  let app = XCUIApplication()
+                  app.launch()
+                  let single = app.textFields["Person’s name"]
+                  XCTAssertTrue(single.waitForExistence(timeout: 10))
+                  addName("Avery", to: single)
+                  app.buttons["Add person"].tap()
+                  addName("Jordan", to: app.textFields["First name in couple"])
+                  addName("Taylor", to: app.textFields["Second name in couple"])
+                  app.buttons["Add couple"].tap()
+                  addName("Cameron", to: single)
+                  app.buttons["Add person"].tap()
+                  app.terminate()
+                  app.launch()
+                  XCTAssertTrue(app.staticTexts["Jordan & Taylor"].waitForExistence(timeout: 10))
+                  screenshot("Counter-Family", app)
+                  app.buttons["Start a count"].tap()
+                  let first = app.buttons["Avery"]
+                  let couple = app.buttons["Jordan & Taylor"]
+                  let last = app.buttons["Cameron"]
+                  XCTAssertTrue(last.waitForExistence(timeout: 5))
+                  XCTAssertLessThan(first.frame.minY, couple.frame.minY)
+                  XCTAssertLessThan(couple.frame.minY, last.frame.minY)
+                  couple.tap()
+                  XCTAssertEqual(app.staticTexts["headcount"].label, "2")
+                  last.tap()
+                  let more = app.buttons["More guests"]
+                  if !more.isHittable { app.swipeUp() }
+                  more.tap()
+                  XCTAssertEqual(app.staticTexts["headcount"].label, "4")
+                  app.buttons["Fewer guests"].tap()
+                  XCTAssertEqual(app.staticTexts["headcount"].label, "3")
+                  more.tap()
+                  screenshot("Counter-Count", app)
+                  app.buttons["Print / PDF"].tap()
+                  XCTAssertTrue(app.navigationBars["Count PDF"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.buttons["Print"].exists)
+                  screenshot("Counter-PDF", app)
+              }
+              @MainActor private func addName(_ value: String, to field: XCUIElement) {
+                  field.tap()
+                  field.typeText(value)
+              }
+              @MainActor private func screenshot(_ name: String, _ app: XCUIApplication) {
+                  let shot = XCTAttachment(screenshot: app.screenshot())
+                  shot.name = name
+                  shot.lifetime = .keepAlways
+                  add(shot)
+              }
+          }
+          COUNTER_SOURCE
+          cat > project.yml <<'COUNTER_SOURCE'
+          name: Counter
+          options:
+            deploymentTarget:
+              iOS: '26.0'
+          settings:
+            base:
+              SWIFT_VERSION: '5.0'
+          targets:
+            Counter:
+              type: application
+              platform: iOS
+              sources: [Counter.swift, Assets.xcassets]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.counter
+                  MARKETING_VERSION: '1.0'
+                  CURRENT_PROJECT_VERSION: '1'
+                  INFOPLIST_KEY_CFBundleDisplayName: Counter
+                  INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  GENERATE_INFOPLIST_FILE: YES
+                  TARGETED_DEVICE_FAMILY: '1'
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+            CounterUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [CounterUITests.swift]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.counter.uitests
+                  GENERATE_INFOPLIST_FILE: YES
+              dependencies:
+                - target: Counter
+          schemes:
+            Counter:
+              build:
+                targets:
+                  Counter: all
+                  CounterUITests: [test]
+              test:
+                targets: [CounterUITests]
+          COUNTER_SOURCE
+          cat > icon.swift <<'COUNTER_SOURCE'
+          import AppKit
+          let dim = 1024
+          let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: dim, pixelsHigh: dim, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+          NSGraphicsContext.saveGraphicsState()
+          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+          NSColor(calibratedWhite: 0.08, alpha: 1).setFill()
+          NSBezierPath(rect: CGRect(x: 0, y: 0, width: dim, height: dim)).fill()
+          let outer = NSBezierPath(roundedRect: CGRect(x: 254, y: 254, width: 516, height: 516), xRadius: 145, yRadius: 145)
+          NSGradient(starting: NSColor(white: 0.34, alpha: 1), ending: NSColor(white: 0.12, alpha: 1))?.draw(in: outer, angle: -90)
+          outer.lineWidth = 7
+          NSColor(white: 0.48, alpha: 1).setStroke()
+          outer.stroke()
+          NSColor(white: 0.96, alpha: 1).setFill()
+          for rect in [CGRect(x: 472, y: 356, width: 80, height: 312), CGRect(x: 356, y: 472, width: 312, height: 80)] {
+              NSBezierPath(roundedRect: rect, xRadius: 40, yRadius: 40).fill()
+          }
+          NSGraphicsContext.restoreGraphicsState()
+          try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+          COUNTER_SOURCE
+      - name: Build device app and simulator tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          mkdir -p Assets.xcassets/AppIcon.appiconset
+          printf '%s' '{"info":{"version":1,"author":"xcode"}}' > Assets.xcassets/Contents.json
+          printf '%s' '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"version":1,"author":"xcode"}}' > Assets.xcassets/AppIcon.appiconset/Contents.json
+          swift icon.swift Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          xcodegen generate
+          xcodebuild -project Counter.xcodeproj -scheme Counter -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedData build/device CODE_SIGNING_ALLOWED=NO build > device.log 2>&1 || { tail -160 device.log; exit 1; }
+          tail -12 device.log
+          mkdir -p Payload
+          cp -R build/device/Build/Products/Release-iphoneos/Counter.app Payload/
+          test -x Payload/Counter.app/Counter
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' Payload/Counter.app/Info.plist)" = com.amessnerdev.counter
+          test "$(/usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' Payload/Counter.app/Info.plist)" = 26.0
+          zip -q -r Counter.ipa Payload
+          zip -q -r Counter-Xcode.zip Counter.xcodeproj Counter.swift CounterUITests.swift Assets.xcassets
+      - name: Exercise Counter on an iPhone simulator
+        run: |
+          set -euo pipefail
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; a=[s for runtime,sim in sorted(d.items(),reverse=True) if "iOS-26" in runtime for s in sim if s["name"].startswith("iPhone")]; print(next((s["udid"] for s in a if s["name"] in ("iPhone 17", "iPhone 16")), a[0]["udid"] if a else ""))')
+          test -n "$DEVICE"
+          xcrun simctl boot "$DEVICE" || true
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl status_bar "$DEVICE" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100
+          xcodebuild -project Counter.xcodeproj -scheme Counter -destination "platform=iOS Simulator,id=$DEVICE" -derivedData build/simulator -parallel-testing-enabled NO -resultBundlePath Counter.xcresult test > test.log 2>&1 || { tail -170 test.log; exit 1; }
+          tail -32 test.log
+          APP_DATA=$(xcrun simctl get_app_container "$DEVICE" com.amessnerdev.counter data)
+          PDF=$(find "$APP_DATA/tmp" -name Count.pdf -print -quit)
+          test -s "$PDF"
+          swift - "$PDF" <<'SWIFT'
+          import Foundation
+          import PDFKit
+          let pdf = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1]))!
+          let text = pdf.string ?? ""
+          precondition(text.contains("4"), text)
+          precondition(text.contains("Jordan & Taylor"), text)
+          precondition(text.contains("Cameron"), text)
+          precondition(text.contains("+ 1 guest"), text)
+          precondition(!text.contains("Avery"), text)
+          SWIFT
+          mkdir -p screenshots
+          xcrun xcresulttool export attachments --path Counter.xcresult --output-path screenshots
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          folder = pathlib.Path('screenshots')
+          manifest = json.loads((folder / 'manifest.json').read_text())
+          for test in manifest:
+              for att in test.get('attachments', []):
+                  for name in ('Counter-Family', 'Counter-Count', 'Counter-PDF'):
+                      if att.get('suggestedHumanReadableName', '').startswith(name):
+                          shutil.copyfile(folder / att['exportedFileName'], name + '.png')
+          for name in ('Counter-Family', 'Counter-Count', 'Counter-PDF'):
+              assert pathlib.Path(name + '.png').stat().st_size > 1000, name
+          PY
+      - name: Publish build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" Counter.ipa Counter-Xcode.zip Counter-Family.png Counter-Count.png Counter-PDF.png --target "$GITHUB_SHA" --title "Counter · Build ${{ github.run_number }}" --notes 'Native iPhone app for iOS 26 or later. Counter.ipa is unsigned and needs signing for sideloading. Family data stays in the app on the device; the app has no accounts, sync, or network calls. Use Print / PDF to preview, save, share, or print a count.'
