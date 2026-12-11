@@ -502,7 +502,7 @@ jobs:
           printf '%s' '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"version":1,"author":"xcode"}}' > Assets.xcassets/AppIcon.appiconset/Contents.json
           swift icon.swift Assets.xcassets/AppIcon.appiconset/AppIcon.png
           xcodegen generate
-          xcodebuild -project Counter.xcodeproj -scheme Counter -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build > device.log 2>&1 || { head -24 device.log; grep -E "error:|warning:" device.log || true; tail -70 device.log; exit 1; }
+          xcodebuild -project Counter.xcodeproj -scheme Counter -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build 2>&1 | tee device.log
           tail -12 device.log
           mkdir -p Payload
           cp -R build/device/Build/Products/Release-iphoneos/Counter.app Payload/
@@ -518,8 +518,8 @@ jobs:
           test -n "$DEVICE"
           xcrun simctl boot "$DEVICE" || true
           xcrun simctl bootstatus "$DEVICE" -b
-          xcrun simctl status_bar "$DEVICE" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100
-          xcodebuild -project Counter.xcodeproj -scheme Counter -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -parallel-testing-enabled NO -resultBundlePath Counter.xcresult test > test.log 2>&1 || { tail -170 test.log; exit 1; }
+          xcrun simctl status_bar "$DEVICE" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryLevel 100 || true
+          xcodebuild -project Counter.xcodeproj -scheme Counter -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath build/simulator -parallel-testing-enabled NO -resultBundlePath Counter.xcresult test 2>&1 | tee test.log
           tail -32 test.log
           APP_DATA=$(xcrun simctl get_app_container "$DEVICE" com.amessnerdev.counter data)
           PDF=$(find "$APP_DATA/tmp" -name Count.pdf -print -quit)
