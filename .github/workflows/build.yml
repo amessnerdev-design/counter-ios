@@ -1,5 +1,8 @@
 name: Build Counter for iPhone
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -472,7 +475,7 @@ jobs:
           cat > icon.swift <<'COUNTER_SOURCE'
           import AppKit
           let dim = 1024
-          let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: dim, pixelsHigh: dim, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+          let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: dim, pixelsHigh: dim, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
           NSGraphicsContext.saveGraphicsState()
           NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
           NSColor(calibratedWhite: 0.08, alpha: 1).setFill()
